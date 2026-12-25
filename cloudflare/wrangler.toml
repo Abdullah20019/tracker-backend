@@ -1,0 +1,15 @@
+name = "paktrack-api"
+main = "worker.js"
+compatibility_date = "2025-12-01"
+workers_dev = false
+preview_urls = false
+
+[[ratelimits]]
+name = "SINGLE"
+namespace_id = "10601"
+simple = { limit = 60, period = 60 }
+
+[[ratelimits]]
+name = "BULK"
+namespace_id = "10602"
+simple = { limit = 12, period = 60 }
