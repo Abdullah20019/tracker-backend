@@ -28,7 +28,7 @@ async function session(url) {
   return { token, headers: { cookie, Referer: url, 'X-Requested-With': 'XMLHttpRequest' } }
 }
 
-async function lookup(id, n) {
+async function lookup(id, n, webTrack) {
   const event = (status, timestamp, location, details) => ({ status, timestamp, location, details })
   if (id === 'tcs') {
     const r = await send('https://www.tcsexpress.com/apibridge', {
@@ -48,9 +48,17 @@ async function lookup(id, n) {
     return { events: (data?.transactionStatusHistory || []).map(x => event(x.transactionStatusMessage, x.modifiedDatetime)) }
   }
   if (id === 'daewoo') {
-    const r = await send('https://careconnectapi.daewoo.net.pk:4432/api/Tracking/GetTrackingDetailsFastExByCN?ConsignmentId=' + n)
-    const data = (await r.json()).BookingDetails
-    return { status: data?.status_name, events: (data?.hdTrackingDetail || []).map(x => event(x.status || x.reason, x.dateTime, x.destination || x.source, x.reason)) }
+    const r = await send('https://careconnectapi.daewoo.net.pk:4432/api/Tracking/tracking',
+      { searchId: Number(n), webTrack: Number(webTrack) })
+    const payload = await r.json()
+    if (payload.success !== true) return { events: [] }
+    const data = payload.data
+    const shipment = data.shipmentDetails
+    const events = (data.trackingTimeline || []).map(x =>
+      event(x.typeName || x.status, x.dateTime, x.source_ccp_name || x.source_terminal_initial))
+    events.sort((a,b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
+    return { status: shipment?.status_name, events,
+      shipmentDetails: { origin: shipment?.stn, destination: shipment?.dtn, bookingDate: shipment?.booking_datetime } }
   }
   if (id === 'trax') {
     const { token, headers } = await session('https://sonic.pk/tracking')
@@ -67,8 +75,14 @@ async function lookup(id, n) {
     const query = new URLSearchParams({ cn_number: n })
     if (token) query.set('_token', token)
     const init = await send(base + '/shipment_tracking-new?' + query, undefined, headers)
-    await init.body?.cancel()
-    response = await send(base + '/shipment_tracking_view?cn_number=' + n, undefined, headers)
+    response = init
+    if (init.headers.get('Content-Type')?.includes('application/json')) {
+      const state = await init.json()
+      if (!state.success) return { events: [] }
+      const cookies = init.headers.getAll('Set-Cookie')
+      if (cookies.length) headers.cookie = cookies.map(x => x.split(';')[0]).join('; ')
+      response = await send(base + '/shipment_tracking_view', undefined, headers)
+    }
     selector = '.tracking-item'
     fields = { status: '.tracking-content', timestamp: '.tracking-date' }
   } else if (id === 'mp') {
@@ -98,7 +112,8 @@ async function lookup(id, n) {
     })
   }
   const html = await parser.transform(response).text()
-  if (/captcha|just a moment/i.test(html) && !rows.length) throw Error()
+  if (/No tracking record found with the provided consignment number/i.test(html)) return { events: [] }
+  if (/<title[^>]*>[^<]*(captcha|just a moment)|cf-chl-widget/i.test(html) && !rows.length) throw Error()
   if (id === 'pakpost') {
     let date
     const events = []
@@ -114,7 +129,7 @@ async function lookup(id, n) {
   return { events: rows }
 }
 
-async function track(courier, value) {
+async function track(courier, value, webTrack) {
   const n = typeof value === 'string' ? value.trim().toUpperCase() : ''
   let id = courier === 'callcourier' ? 'postex' : courier
   if (!id) id = /^(UMS|RGL|PAR|COD|EMS|VPL|VPP)/.test(n) ? 'pakpost' : /^CP\d{12}$/.test(n) ? 'blueex' : /^\d{12,13}$/.test(n) ? 'tcs' :
@@ -122,7 +137,10 @@ async function track(courier, value) {
   const result = { courier: carriers[id]?.[0] || 'Unknown', trackingNumber: n, success: false, events: [], progressSteps: [], cached: false }
   if (!Object.hasOwn(carriers, id) || !carriers[id][1].test(n)) return { ...result, error: 'Invalid courier or tracking number.' }
   try {
-    const data = await lookup(id, n)
+    if (id === 'daewoo' && (!/^\d{1,15}$/.test(String(webTrack)) || !Number(webTrack))) {
+      return { ...result, error: 'Enter the Web Track ID printed on your Daewoo receipt.' }
+    }
+    const data = await lookup(id, n, webTrack)
     const events = data.events.filter(x => x.status?.trim())
     const latest = events[0]
     const status = data.status || latest?.status
@@ -154,7 +172,7 @@ export default {
         (input.courier != null && typeof input.courier !== 'string')) return json({detail:'Invalid tracking request.'},400)
     const results = []
     for (let i = 0; i < numbers.length; i += 4) {
-      results.push(...await Promise.all(numbers.slice(i,i+4).map(n => track(input.autoDetect ? null : input.courier,n))))
+      results.push(...await Promise.all(numbers.slice(i,i+4).map(n => track(input.autoDetect ? null : input.courier,n,input.webTrack))))
     }
     return json(bulk ? results : results[0])
   },
